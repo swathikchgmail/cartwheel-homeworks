@@ -121,6 +121,64 @@ def test_load_period_rejects_an_unknown_label():
         load_period({"periods": []}, "before")
 
 
+def _window(label):
+    from datetime import datetime, timezone
+
+    start = datetime(2026, 11, 17, 19, 12, tzinfo=timezone.utc)
+    return {"label": label, "from": start, "to": start}
+
+
+CONFIG = {"judge_id": "j-v1", "model": "claude-haiku-4-5", "threshold": 0.15}
+COUNTS = {"traces": 90, "conversations": 50, "random_sample": 10, "risk_sample": {"policy_lookup": 18}}
+ESTIMATE = {"raw": 0.1, "corrected": 0.0, "ci_low": 0.0, "ci_high": 0.4, "confidence": 0.95,
+            "failure_sensitivity": 0.75, "pass_specificity": 0.8621, "n_sample": 10}
+
+
+def test_history_record_includes_the_estimate_and_counts():
+    from monitoring.report import history_record
+
+    record = history_record(_window("after"), CONFIG, COUNTS, ESTIMATE)
+
+    assert (record["conversations"], record["corrected"], record["pass_specificity"]) == (50, 0.0, 0.8621)
+
+
+def test_history_record_without_an_estimate_records_zero_counts():
+    from monitoring.report import history_record
+
+    record = history_record(_window("last-24h"), CONFIG, {"traces": 0, "conversations": 0}, None)
+
+    assert (record["conversations"], "corrected" in record) == (0, False)
+
+
+def test_upsert_history_replaces_a_rerun_in_place(tmp_path):
+    from monitoring.report import history_record, upsert_history
+
+    path = tmp_path / "history.jsonl"
+    upsert_history(path, history_record(_window("before"), CONFIG, COUNTS, ESTIMATE))
+    upsert_history(path, history_record(_window("after"), CONFIG, COUNTS, ESTIMATE))
+    history = upsert_history(path, history_record(_window("before"), CONFIG, COUNTS, {**ESTIMATE, "raw": 0.2}))
+
+    assert [(h["label"], h["raw"]) for h in history] == [("before", 0.2), ("after", 0.1)]
+
+
+def test_write_chart_skips_history_without_estimates(tmp_path):
+    from monitoring.report import history_record, write_chart
+
+    history = [history_record(_window("last-24h"), CONFIG, {"traces": 0, "conversations": 0}, None)]
+
+    assert write_chart(tmp_path / "chart.svg", history, 0.15, "policy_not_cited") is False
+
+
+def test_write_chart_draws_every_estimate(tmp_path):
+    from monitoring.report import history_record, write_chart
+
+    path = tmp_path / "chart.svg"
+    history = [history_record(_window(label), CONFIG, COUNTS, ESTIMATE) for label in ("before", "after")]
+    write_chart(path, history, 0.15, "policy_not_cited")
+
+    assert ">before<" in path.read_text() and ">after<" in path.read_text()
+
+
 def test_risk_groups_from_config_rejects_an_unknown_group():
     with pytest.raises(ValueError, match="unknown risk group"):
         risk_groups_from_config({"risk_groups": ["not_a_group"]})

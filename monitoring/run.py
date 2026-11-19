@@ -19,10 +19,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from monitoring.report import history_record, upsert_history, write_chart
 from monitoring.sample import DEFAULT_RISK_GROUPS, select_traces
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = ROOT / "monitoring" / "config.json"
+HISTORY_PATH = ROOT / "monitoring" / "history.jsonl"
+CHART_PATH = ROOT / "monitoring" / "prevalence.svg"
 SCENARIOS_PATH = ROOT / "scenarios" / "monitoring_scenarios.jsonl"
 OUTPUT_DIR = ROOT / "monitoring" / "output"
 SEED = 7
@@ -171,12 +174,31 @@ def _confirm(assume_yes: bool) -> bool:
     return assume_yes or input("Run the judge on these traces? [y/N] ").strip().lower() == "y"
 
 
+def record_result(window: dict[str, Any], config: dict[str, Any], counts: dict[str, Any],
+                  estimate: dict[str, Any] | None) -> None:
+    """Update the period history line and redraw the prevalence chart."""
+    history = upsert_history(HISTORY_PATH, history_record(window, config, counts, estimate))
+    write_chart(CHART_PATH, history, config["threshold"], config["judge_mode"])
+
+
+def judge_and_score(config: dict[str, Any], plan: dict[str, Any]) -> tuple[dict[str, int], dict[str, int], dict[str, Any]]:
+    """Judge the union once, then estimate prevalence from the random sample only."""
+    from monitoring.correct import corrected_mode_prevalence
+    from monitoring.run_judges import judge_sample, judge_test_data
+
+    random_verdicts, risk_verdicts = split_verdicts(plan, judge_sample(config["judge_id"], plan["to_judge"]))
+    estimate = corrected_mode_prevalence(list(random_verdicts.values()), *judge_test_data(config["judge_id"]))
+    return random_verdicts, risk_verdicts, estimate
+
+
 def run(args: argparse.Namespace) -> int:
     config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
     window, conversations, trace_count = collect(config, args)
     if not conversations:
         print(f"{window['label']}: no eligible conversations, judge not called")
-        save_output(window, {"counts": _summary(conversations, 0, None)})
+        counts = _summary(conversations, 0, None)
+        save_output(window, {"counts": counts})
+        record_result(window, config, counts, None)
         return 0
     plan = select_traces(conversations, config["random_rate"], risk_groups_from_config(config), seed=SEED)
     counts = _summary(conversations, trace_count, plan)
@@ -184,17 +206,22 @@ def run(args: argparse.Namespace) -> int:
     if args.dry_run or not _confirm(args.yes):
         print("judge not run")
         return 0
-    from monitoring.run_judges import judge_sample
+    from monitoring.write_scores import build_score_records, post_scores
 
-    random_verdicts, risk_verdicts = split_verdicts(plan, judge_sample(config["judge_id"], plan["to_judge"]))
-    path = save_output(window, {
-        "judge_id": config["judge_id"], "model": config["model"], "counts": counts,
+    random_verdicts, risk_verdicts, estimate = judge_and_score(config, plan)
+    written = post_scores(build_score_records(
+        config["judge_mode"], random_verdicts, risk_verdicts, estimate, window["label"]))
+    save_output(window, {
+        "judge_id": config["judge_id"], "model": config["model"], "counts": counts, "estimate": estimate,
         "conversations": [{k: c[k] for k in ("id", "group", "tools", "turn_count")} for c in conversations],
         "risk_groups": {name: [t["id"] for t in group] for name, group in plan["risk_groups"].items()},
         "random_verdicts": random_verdicts, "risk_verdicts": risk_verdicts,
     })
+    record_result(window, config, counts, estimate)
     print(f"random flagged {sum(random_verdicts.values())}/{len(random_verdicts)}, "
-          f"risk flagged {sum(risk_verdicts.values())}/{len(risk_verdicts)}; saved {path.relative_to(ROOT)}")
+          f"risk flagged {sum(risk_verdicts.values())}/{len(risk_verdicts)}, {written} scores written; "
+          f"raw {estimate['raw']}, corrected {estimate['corrected']} "
+          f"[{estimate['ci_low']}, {estimate['ci_high']}]")
     return 0
 
 

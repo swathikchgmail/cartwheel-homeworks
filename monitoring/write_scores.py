@@ -71,7 +71,24 @@ def build_score_records(
         data_type, trace_id, comment (comment is None for verdicts).
     """
     ### YOUR CODE HERE (hw7)
-    raise NotImplementedError("hw7: implement build_score_records")
+    def verdict(kind: str, trace_id: str, value: int) -> dict[str, Any]:
+        name = f"{mode}_{kind}"
+        return {"score_id": _stable_id(mode, kind, trace_id), "name": name, "value": float(value),
+                "data_type": "NUMERIC", "trace_id": trace_id, "comment": None}
+
+    records = [verdict("verdict", tid, value) for tid, value in random_verdicts.items()]
+    records += [verdict("risk_verdict", tid, value) for tid, value in risk_verdicts.items()]
+    comment = (f"95% CI {estimate['ci_low']}-{estimate['ci_high']}, "
+               f"raw {estimate['raw']}, n={estimate['n_sample']}")
+    records.append({
+        "score_id": _stable_id(mode, "prevalence", batch_label),
+        "name": f"{mode}_corrected_prevalence",
+        "value": float(estimate["corrected"]),
+        "data_type": "NUMERIC",
+        "trace_id": None,
+        "comment": comment,
+    })
+    return records
 
 
 # ---------------------------------------------------------------------------

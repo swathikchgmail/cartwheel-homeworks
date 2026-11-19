@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Sequence
 
+import numpy as np
+
 
 def corrected_mode_prevalence(
     sample_preds: Sequence[int],
@@ -56,4 +58,78 @@ def corrected_mode_prevalence(
             missing a usable correction, or no bootstrap replicate is valid.
     """
     ### YOUR CODE HERE (hw7)
-    raise NotImplementedError("hw7: implement corrected_mode_prevalence")
+    sample, labels, preds = _validated(sample_preds, test_labels, test_preds)
+    sensitivity = preds[labels == 1].mean()
+    specificity = 1 - preds[labels == 0].mean()
+    raw = sample.mean()
+    corrected = _rogan_gladen(raw, sensitivity, specificity)
+    if corrected is None:
+        raise ValueError("the judge has no usable correction (sensitivity + specificity <= 1)")
+    low, high = _bootstrap_interval(sample, labels, preds, confidence, bootstrap_iterations, seed)
+    return {
+        "raw": round(float(raw), 4),
+        "corrected": round(float(np.clip(corrected, 0, 1)), 4),
+        "ci_low": round(low, 4),
+        "ci_high": round(high, 4),
+        "confidence": confidence,
+        "failure_sensitivity": round(float(sensitivity), 4),
+        "pass_specificity": round(float(specificity), 4),
+        "n_sample": int(sample.size),
+    }
+
+
+def _validated(
+    sample_preds: Sequence[int], test_labels: Sequence[int], test_preds: Sequence[int]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Check the inputs and return them as integer arrays."""
+    if not sample_preds or not test_labels or not test_preds:
+        raise ValueError("sample and test inputs must be nonempty")
+    if len(test_labels) != len(test_preds):
+        raise ValueError("test labels and predictions differ in length")
+    arrays = tuple(np.asarray(values, dtype=int) for values in (sample_preds, test_labels, test_preds))
+    if any(not np.isin(array, (0, 1)).all() for array in arrays):
+        raise ValueError("every value must be 0 or 1")
+    if not (arrays[1] == 1).any() or not (arrays[1] == 0).any():
+        raise ValueError("the test labels need both failures and passes")
+    return arrays
+
+
+def _rogan_gladen(raw: float, sensitivity: float, specificity: float) -> float | None:
+    """(raw + specificity - 1) / (sensitivity + specificity - 1), or None if undefined."""
+    denominator = sensitivity + specificity - 1
+    if denominator <= 0:
+        return None
+    return (raw + specificity - 1) / denominator
+
+
+def _bootstrap_interval(
+    sample: np.ndarray,
+    labels: np.ndarray,
+    preds: np.ndarray,
+    confidence: float,
+    iterations: int,
+    seed: int | None,
+) -> tuple[float, float]:
+    """Percentile interval from independent resamples of both data sources.
+
+    Time O(B * (n + m)) and space O(B * (n + m)) for B iterations, n sampled
+    verdicts and m held-out records, vectorized in NumPy.
+    """
+    rng = np.random.default_rng(seed)
+    raw = sample[rng.integers(0, sample.size, (iterations, sample.size))].mean(axis=1)
+    rows = rng.integers(0, labels.size, (iterations, labels.size))
+    draw_labels, draw_preds = labels[rows], preds[rows]
+    failures = (draw_labels == 1).sum(axis=1)
+    passes = (draw_labels == 0).sum(axis=1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        sensitivity = ((draw_preds == 1) & (draw_labels == 1)).sum(axis=1) / failures
+        specificity = ((draw_preds == 0) & (draw_labels == 0)).sum(axis=1) / passes
+        denominator = sensitivity + specificity - 1
+        estimates = (raw + specificity - 1) / denominator
+    valid = (failures > 0) & (passes > 0) & (denominator > 0)
+    if not valid.any():
+        raise ValueError("no bootstrap replicate could be corrected")
+    kept = np.clip(estimates[valid], 0, 1)
+    tail = (1 - confidence) / 2 * 100
+    low, high = np.percentile(kept, [tail, 100 - tail])
+    return float(low), float(high)
