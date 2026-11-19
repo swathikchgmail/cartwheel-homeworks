@@ -1,0 +1,46 @@
+name: monitor
+
+# Homework 7: run the frozen policy_not_cited-v1 judge over the last 24 hours
+# of Langfuse traces. Langfuse runs on the student's computer, so the job runs
+# on a self-hosted runner that can reach LANGFUSE_HOST. Only schedule and
+# manual triggers are used, so pull requests never run code on that machine.
+on:
+  schedule:
+    - cron: "0 14 * * *"  # daily, 14:00 UTC
+  workflow_dispatch:
+
+concurrency:
+  group: monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    name: monitor policy_not_cited
+    runs-on: self-hosted
+    timeout-minutes: 30
+    env:
+      LANGFUSE_HOST: ${{ vars.LANGFUSE_HOST }}
+      LANGFUSE_PUBLIC_KEY: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
+      LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync
+
+      # Groups the window's traces by meta.session_id, samples them, judges the
+      # union once, corrects the random-sample rate, and writes Langfuse scores.
+      # An empty window records a zero count and exits 0 without the judge.
+      - name: Monitor the last 24 hours
+        run: uv run python -m monitoring.run --last-hours 24 --yes
+
+      - name: Upload the monitoring output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: monitor-${{ github.run_id }}
+          path: |
+            monitoring/output
+            monitoring/history.jsonl
+            monitoring/prevalence.svg
+          if-no-files-found: warn
